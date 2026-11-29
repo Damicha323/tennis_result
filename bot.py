@@ -17,29 +17,44 @@ BTN_RES = "📊 Результаты за сегодня"
 BTN_LINE = "📋 Линия ТТ"
 STATE_FILE = Path("fon_state.json")
 META_FILE = Path("bot_meta.json")
-NIGHT_HOUR = int(os.environ.get("NIGHT_HOUR_MSK", "1"))
-CAPTCHA_IDLE_MIN = 15
-NIGHT_IDLE_HOURS = 8
+ARCH_FILE = Path("archive.json")
+NH, NM = map(int, os.environ.get("NIGHT_TIME_MSK", "00:10").split(":"))
+CAPTCHA_IDLE_MIN, NIGHT_IDLE_HOURS = 15, 8
+ARCH_KEEP_DAYS, DAYS_MAX = 10, 7
 SEL_RES = 'div[class*="results-event--"]'
 SEL_LINE = 'div[class*="sport-base-event--"]'
+HEAD_RES = ["Дата","Время","Турнир","Игрок 1","Игрок 2","Итог","Сеты","Победитель",
+            "Сеты_1","Сеты_2","Очки_1","Очки_2","Тотал_очков","Разница_очков","Кол_во_сетов"]
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tt-bot")
 lock = asyncio.Lock()
-S = {"pw": None, "browser": None, "page": None, "waiting": False,
-     "chat": None, "ts": None, "task": None, "night": False}
-day_store = {}
+S = {"pw": None, "browser": None, "page": None, "waiting": False, "chat": None, "ts": None, "task": None}
 KB = ReplyKeyboardMarkup([[BTN_RES], [BTN_LINE]], resize_keyboard=True)
 
 def now(): return datetime.now(MSK)
+def today_iso(): return now().strftime("%Y-%m-%d")
+def yest_iso(): return (now() - timedelta(days=1)).strftime("%Y-%m-%d")
 def label(iso): return datetime.strptime(iso, "%Y-%m-%d").strftime("%d.%m.%Y") if iso else now().strftime("%d.%m.%Y")
-def load_meta():
-    try: return json.loads(META_FILE.read_text())
-    except Exception: return {}
-META = load_meta()
+def load_json(p, d):
+    try: return json.loads(p.read_text())
+    except Exception: return d
+META = load_json(META_FILE, {})
+ARCH = {k: set(v) for k, v in load_json(ARCH_FILE, {}).items()}
 def save_meta():
     try: META_FILE.write_text(json.dumps(META))
     except Exception: pass
+def save_arch():
+    cutoff = (now() - timedelta(days=ARCH_KEEP_DAYS)).strftime("%d.%m.%Y")
+    for d in list(ARCH):
+        if d < cutoff: del ARCH[d]
+    try: ARCH_FILE.write_text(json.dumps({k: sorted(v) for k, v in ARCH.items()}))
+    except Exception: pass
+def closed_add(iso):
+    c = META.setdefault("closed", [])
+    if iso not in c: c.append(iso)
+    META["closed"] = c[-15:]; save_meta()
+def rkey(r): return f"{r[1]}|{r[2]}|{r[3]}|{r[4]}"
 
 def proxy_cfg():
     if not PROXY_URL: return None
@@ -56,11 +71,11 @@ async def close_session(save=False):
         if S["browser"]: await S["browser"].close()
         if S["pw"]: await S["pw"].stop()
     except Exception: pass
-    S.update(pw=None, browser=None, page=None, waiting=False, chat=None, ts=None, task=None, night=False)
+    S.update(pw=None, browser=None, page=None, waiting=False, chat=None, ts=None, task=None)
 
 def idle_expired():
     if not S["waiting"] or not S["ts"]: return False
-    lim = timedelta(hours=NIGHT_IDLE_HOURS) if S["night"] else timedelta(minutes=CAPTCHA_IDLE_MIN)
+    lim = timedelta(hours=NIGHT_IDLE_HOURS) if (S["task"] or {}).get("night") else timedelta(minutes=CAPTCHA_IDLE_MIN)
     return now() - S["ts"] > lim
 
 async def ensure_browser():
@@ -166,8 +181,8 @@ async def scroll_collect(page, js):
         last = cur; steps += 1
     return list(found.values())
 
-def make_results_csv(raw, date_str, drop_yesterday):
-    store = day_store.setdefault(date_str, {})
+def build_rows(raw, date_str, drop_yesterday):
+    out = []
     for r in raw:
         if drop_yesterday and "Вчера" in r["time"]: continue
         m = re.search(r"\d{1,2}:\d{2}", r["time"])
@@ -184,36 +199,29 @@ def make_results_csv(raw, date_str, drop_yesterday):
             try: s1, s2 = map(int, total.split(":"))
             except Exception: pass
         else: total = f"{s1}:{s2}"
-        store[(tm, r["p1"], r["p2"])] = [date_str, tm, r["tournament"], r["p1"], r["p2"],
-            total, " ".join(sets), s1, s2, p1, p2, p1 + p2, p1 - p2, len(sets)]
-    today_lbl = now().strftime("%d.%m.%Y")
-    for d in list(day_store):
-        if d not in (date_str, today_lbl): del day_store[d]
-    data = sorted(store.values(), key=lambda r: (r[1], r[2], r[3]))
+        winner = r["p1"] if s1 > s2 else (r["p2"] if s2 > s1 else "")
+        out.append([date_str, tm, r["tournament"], r["p1"], r["p2"], total, " ".join(sets),
+                    winner, s1, s2, p1, p2, p1 + p2, p1 - p2, len(sets)])
+    return sorted(out, key=lambda r: (r[1], r[2], r[3]))
+
+def make_csv(rows, head):
     buf = io.StringIO(); buf.write("\ufeff")
     w = csv.writer(buf, delimiter="\t")
-    w.writerow(["Дата","Время","Турнир","Игрок 1","Игрок 2","Итог","Сеты","Сеты_1","Сеты_2",
-                "Очки_1","Очки_2","Тотал_очков","Разница_очков","Кол_во_сетов"])
-    w.writerows(data)
-    return len(data), buf.getvalue().encode("utf-8")
+    w.writerow(head); w.writerows(rows)
+    return buf.getvalue().encode("utf-8")
 
 def make_line_csv(raw):
     seen = {}
     for r in raw:
-        key = (r["tournament"], r["time"], r["match"])
-        if key not in seen:
-            seen[key] = [r["tournament"], r["time"], r["match"], r["p1"], r["p2"],
-                         r["f1"], r["k1"], r["f2"], r["k2"], r["total"], r["over"], r["under"]]
-    data = list(seen.values())
-    buf = io.StringIO(); buf.write("\ufeff")
-    w = csv.writer(buf, delimiter="\t")
-    w.writerow(["Турнир","Время","Матч","П1","П2","Фора 1","Кэф Ф1","Фора 2","Кэф Ф2","Тотал","Больше","Меньше"])
-    w.writerows(data)
-    return len(data), buf.getvalue().encode("utf-8")
+        k = (r["tournament"], r["time"], r["match"])
+        if k not in seen:
+            seen[k] = [r["tournament"], r["time"], r["match"], r["p1"], r["p2"],
+                       r["f1"], r["k1"], r["f2"], r["k2"], r["total"], r["over"], r["under"]]
+    return list(seen.values())
 
 def task_urls(task):
-    if task[0] == "results":
-        return [URL_RES + (f"?date={task[1]}" if task[1] else "")]
+    if task["kind"] == "results":
+        return [URL_RES + (f"?date={task['iso']}" if task.get("iso") else "")]
     urls = [LINE_URL]
     for u in ("https://fon.bet/sports/table-tennis", "https://fon.bet/line/table-tennis"):
         if u not in urls: urls.append(u)
@@ -221,7 +229,7 @@ def task_urls(task):
 
 async def open_page(task):
     page = S["page"]
-    sel = SEL_LINE if task[0] == "line" else SEL_RES
+    sel = SEL_LINE if task["kind"] == "line" else SEL_RES
     for u in task_urls(task):
         try:
             await page.goto(u, wait_until="domcontentloaded", timeout=60000)
@@ -232,7 +240,7 @@ async def open_page(task):
             return "ok"
         except Exception:
             continue
-    if task[0] == "line":
+    if task["kind"] == "line":
         try:
             await page.goto("https://fon.bet/sports", wait_until="domcontentloaded", timeout=60000)
             await page.wait_for_timeout(3000)
@@ -246,9 +254,8 @@ async def open_page(task):
     return "fail"
 
 async def complete_task(bot, chat_id):
-    task, night, page = S["task"], S["night"], S["page"]
-    if task is None: task = ("results", None)
-    sel = SEL_LINE if task[0] == "line" else SEL_RES
+    task, page = S["task"], S["page"]
+    sel = SEL_LINE if task["kind"] == "line" else SEL_RES
     if not await page.locator(sel).count():
         st = await open_page(task)
         if st == "captcha":
@@ -258,30 +265,42 @@ async def complete_task(bot, chat_id):
         if st == "fail":
             await bot.send_photo(chat_id, await page.screenshot(), caption="❌ Страница не прогрузилась.")
             await close_session(False); return
-    if task[0] == "line":
-        raw = await scroll_collect(page, COLLECT_LINE)
-        if not raw:
-            await bot.send_message(chat_id, "❌ Линия пуста (строк нет).")
-            await close_session(False); return
-        n, payload = make_line_csv(raw)
+    if task["kind"] == "line":
+        rows = make_line_csv(await scroll_collect(page, COLLECT_LINE))
+        if not rows:
+            await bot.send_message(chat_id, "❌ Линия пуста."); await close_session(False); return
+        payload = make_csv(rows, ["Турнир","Время","Матч","П1","П2","Фора 1","Кэф Ф1","Фора 2","Кэф Ф2","Тотал","Больше","Меньше"])
         fname = f"Линия_ТТ_{now().strftime('%Y-%m-%d_%H%M')}.csv"
-        cap = f"📋 Линия настольный теннис: {n} матчей (на {now().strftime('%H:%M')} МСК)"
+        cap = f"📋 Линия: {len(rows)} матчей ({now().strftime('%H:%M')} МСК)"
+        await close_session(True)
+        await bot.send_document(chat_id, document=io.BytesIO(payload), filename=fname, caption=cap)
+        return
+    iso = task.get("iso"); date_str = label(iso)
+    rows = build_rows(await scroll_collect(page, COLLECT_RES), date_str, iso is None)
+    arch = ARCH.setdefault(date_str, set())
+    mode = task.get("mode", "full")
+    if mode == "delta":
+        send_rows = [r for r in rows if rkey(r) not in arch]
+        if not send_rows:
+            await bot.send_message(chat_id, f"🆕 Новых матчей за {date_str} нет (в базе уже {len(arch)}).")
+            await close_session(True); return
+        cap = f"🆕 {date_str}: +{len(send_rows)} новых (в базе {len(arch) + len(send_rows)})"
     else:
-        raw = await scroll_collect(page, COLLECT_RES)
-        iso = task[1]; date_str = label(iso)
-        n, payload = make_results_csv(raw, date_str, iso is None)
-        if not n:
+        send_rows = rows
+        if not send_rows:
             await bot.send_message(chat_id, f"❌ За {date_str} завершённых матчей нет.")
             await close_session(False); return
-        fname = f"Результаты_ТТ_{date_str.replace('.', '-')}_{now().strftime('%H%M')}.csv"
-        cap = f"{'🌙 Автовыгрузка' if night else '✅'} за {date_str}: {n} матчей"
-        if night: cap += " (за вчера не было запросов)"
-        else:
-            META["last_manual"] = date_str; save_meta()
+        cap = (f"🌙 {date_str} закрыты: {len(send_rows)} матчей (полные сутки)" if task.get("night")
+               else f"✅ {date_str}: {len(send_rows)} матчей (полный)")
+    for r in send_rows: arch.add(rkey(r))
+    save_arch()
+    if iso and (task.get("night") or mode == "full"): closed_add(iso)
+    payload = make_csv(send_rows, HEAD_RES)
+    fname = f"Результаты_ТТ_{date_str.replace('.', '-')}_{now().strftime('%H%M')}.csv"
     await close_session(True)
     await bot.send_document(chat_id, document=io.BytesIO(payload), filename=fname, caption=cap)
 
-async def run_task(bot, chat_id, task, night=False):
+async def run_task(bot, chat_id, task):
     async with lock:
         if idle_expired(): await close_session(False)
         if S["waiting"]:
@@ -289,71 +308,100 @@ async def run_task(bot, chat_id, task, night=False):
         await ensure_browser()
         st = await open_page(task)
         if st == "captcha":
-            S.update(waiting=True, chat=chat_id, ts=now(), task=task, night=night)
+            S.update(waiting=True, chat=chat_id, ts=now(), task=task)
             await bot.send_photo(chat_id, await S["page"].screenshot(),
                 caption="🔐 Фонбет просит капчу. Пришли ответ текстом — я продолжу.")
             return
         if st == "fail":
             shot = await S["page"].screenshot()
             await close_session(False)
-            await bot.send_photo(chat_id, shot, caption="❌ Страница не прогрузилась (блок IP / капча / другой URL линии).")
+            await bot.send_photo(chat_id, shot, caption="❌ Страница не прогрузилась (блок IP / капча / другой URL).")
             return
-        S.update(task=task, night=night, chat=chat_id)   # запомнили задачу ДО сбора (фикс бага)
+        S["task"] = task
         await complete_task(bot, chat_id)
 
+# ---------- команды ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     META["chat_id"] = update.effective_chat.id; save_meta()
     await update.message.reply_text(
-        "🏓 Настольный теннис (fon.bet)\n\n"
-        f"{BTN_RES} — результаты за сегодня (/results)\n"
-        f"{BTN_LINE} — линия: кэфы, форы, тоталы (/line)\n"
-        "/prev — результаты за вчера\n"
-        f"🌙 В {NIGHT_HOUR:02d}:00 МСК: если за вчера не запрашивал результаты — сам пришлю вчерашний файл\n"
-        "🔐 Капча — картинка в чат, ответь текстом\n"
-        "/reset — сброс сессии и cookies", reply_markup=KB)
+        "🏓 Настольный теннис (fon.bet), время МСК\n\n"
+        f"{BTN_RES} — только НОВЫЕ матчи сегодня (дельта)\n"
+        "/full — сегодня целиком\n"
+        "/prev — вчера целиком\n"
+        "/days N — прошлые N суток (1–7), по файлу на день\n"
+        f"{BTN_LINE} — линия (/line)\n"
+        f"🌙 Ежедневно в {NH:02d}:{NM:02d} МСК — полные прошлые сутки (без условий)\n"
+        "/status — база и закрытые дни\n"
+        "/reset — сброс cookies (база не трогается)\n"
+        "🔐 Капча — картинка в чат, ответь текстом", reply_markup=KB)
 
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     async with lock:
         await close_session(False)
         try: STATE_FILE.unlink()
         except Exception: pass
-    await update.message.reply_text("🔄 Сессия сброшена.")
+    await update.message.reply_text("🔄 Cookies сброшены. База отправленного сохранена.")
+
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    lines = [f"{d}: {len(v)} матчей" for d, v in sorted(ARCH.items(), reverse=True)[:6]]
+    closed = ", ".join(label(i) for i in META.get("closed", [])[-6:]) or "—"
+    await update.message.reply_text("📦 База отправленного:\n" + ("\n".join(lines) or "пуста") +
+                                    f"\n\n✅ Закрытые сутки: {closed}\n⏳ Жду капчу: {'да' if S['waiting'] else 'нет'}")
 
 async def results(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat.id
-    META["chat_id"] = chat; save_meta()
-    msg = await update.message.reply_text("⏳ Собираю результаты за сегодня (~1–2 мин)…")
+    chat = update.effective_chat.id; META["chat_id"] = chat; save_meta()
+    msg = await update.message.reply_text("⏳ Собираю новые матчи за сегодня…")
     try:
-        await run_task(context.bot, chat, ("results", None))
+        await run_task(context.bot, chat, {"kind": "results", "iso": None, "mode": "delta"})
         await msg.delete()
     except Exception as e:
-        log.exception("results")
-        await msg.edit_text(f"❌ {str(e)[:250]}")
-        await close_session(False)
+        log.exception("results"); await msg.edit_text(f"❌ {str(e)[:250]}"); await close_session(False)
+
+async def full_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat.id; META["chat_id"] = chat; save_meta()
+    msg = await update.message.reply_text("⏳ Собираю сегодня целиком…")
+    try:
+        await run_task(context.bot, chat, {"kind": "results", "iso": None, "mode": "full"})
+        await msg.delete()
+    except Exception as e:
+        await msg.edit_text(f"❌ {str(e)[:250]}"); await close_session(False)
 
 async def prev_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat.id
-    META["chat_id"] = chat; save_meta()
-    iso = (now() - timedelta(days=1)).strftime("%Y-%m-%d")
-    msg = await update.message.reply_text(f"⏳ Собираю результаты за {label(iso)}…")
+    chat = update.effective_chat.id; META["chat_id"] = chat; save_meta()
+    msg = await update.message.reply_text(f"⏳ Собираю {label(yest_iso())} целиком…")
     try:
-        await run_task(context.bot, chat, ("results", iso))
+        await run_task(context.bot, chat, {"kind": "results", "iso": yest_iso(), "mode": "full"})
         await msg.delete()
     except Exception as e:
-        await msg.edit_text(f"❌ {str(e)[:250]}")
-        await close_session(False)
+        await msg.edit_text(f"❌ {str(e)[:250]}"); await close_session(False)
+
+async def days_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat.id; META["chat_id"] = chat; save_meta()
+    try: n = int((context.args or ["1"])[0])
+    except Exception: n = 1
+    n = max(1, min(DAYS_MAX, n))
+    if S["waiting"]:
+        await update.message.reply_text("🔐 Сначала ответь на капчу выше."); return
+    msg = await update.message.reply_text(f"⏳ Заказ: {n} суток, по файлу на день…")
+    for i in range(1, n + 1):
+        iso = (now() - timedelta(days=i)).strftime("%Y-%m-%d")
+        await msg.edit_text(f"⏳ День {i}/{n}: {label(iso)}…")
+        try:
+            await run_task(context.bot, chat, {"kind": "results", "iso": iso, "mode": "full"})
+        except Exception as e:
+            await context.bot.send_message(chat, f"❌ {label(iso)}: {str(e)[:200]}")
+            await close_session(False)
+        await asyncio.sleep(2)
+    await msg.edit_text(f"✅ Заказ выполнен: {n} суток.")
 
 async def line_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat.id
-    META["chat_id"] = chat; save_meta()
-    msg = await update.message.reply_text("⏳ Собираю линию настольного тенниса (~1–2 мин)…")
+    chat = update.effective_chat.id; META["chat_id"] = chat; save_meta()
+    msg = await update.message.reply_text("⏳ Собираю линию…")
     try:
-        await run_task(context.bot, chat, ("line", None))
+        await run_task(context.bot, chat, {"kind": "line"})
         await msg.delete()
     except Exception as e:
-        log.exception("line")
-        await msg.edit_text(f"❌ {str(e)[:250]}")
-        await close_session(False)
+        log.exception("line"); await msg.edit_text(f"❌ {str(e)[:250]}"); await close_session(False)
 
 async def captcha_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat.id
@@ -382,34 +430,39 @@ async def captcha_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await complete_task(context.bot, chat)
             await msg.delete()
         except Exception as e:
-            log.exception("captcha")
-            await update.message.reply_text(f"❌ {str(e)[:250]}")
-            await close_session(False)
+            log.exception("captcha"); await update.message.reply_text(f"❌ {str(e)[:250]}"); await close_session(False)
 
 async def night_job(context: ContextTypes.DEFAULT_TYPE):
     chat = META.get("chat_id")
-    if not chat:
-        log.warning("night: нет chat_id (нажми /start)"); return
-    prev = (now() - timedelta(days=1)).strftime("%Y-%m-%d")
-    if META.get("last_manual") == label(prev):
-        log.info("night: пропуск — за %s уже были запросы", label(prev)); return
+    if not chat: log.warning("night: нет chat_id"); return
     try:
-        await run_task(context.bot, chat, ("results", prev), night=True)
-    except Exception:
-        log.exception("night job")
+        await run_task(context.bot, chat, {"kind": "results", "iso": yest_iso(), "mode": "full", "night": True})
+    except Exception: log.exception("night job")
+
+async def catchup(app):
+    await asyncio.sleep(8)
+    chat = META.get("chat_id")
+    if not chat or yest_iso() in META.get("closed", []): return
+    log.info("catch-up: вчера не закрыто, дошлю полные сутки")
+    try:
+        await run_task(app.bot, chat, {"kind": "results", "iso": yest_iso(), "mode": "full", "night": True})
+    except Exception: log.exception("catchup")
 
 def main():
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(catchup).build()
     app.add_handler(CommandHandler(["start", "help"], start))
     app.add_handler(CommandHandler("reset", reset))
+    app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler(["results", "tt"], results))
+    app.add_handler(CommandHandler("full", full_cmd))
     app.add_handler(CommandHandler("prev", prev_cmd))
+    app.add_handler(CommandHandler("days", days_cmd))
     app.add_handler(CommandHandler(["line", "line_tt"], line_cmd))
     app.add_handler(MessageHandler(filters.Text([BTN_RES]), results))
     app.add_handler(MessageHandler(filters.Text([BTN_LINE]), line_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, captcha_answer))
-    app.job_queue.run_daily(night_job, time=dtime(hour=NIGHT_HOUR, minute=0, tzinfo=MSK))
-    log.info("Бот запущен: результаты + линия, ночь в %02d:00 МСК", NIGHT_HOUR)
+    app.job_queue.run_daily(night_job, time=dtime(hour=NH, minute=NM, tzinfo=MSK))
+    log.info("Бот запущен: дельта+полные, ночь %02d:%02d МСК, /days 1-%d", NH, NM, DAYS_MAX)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
