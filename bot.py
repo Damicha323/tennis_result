@@ -27,7 +27,13 @@ ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "")
 PORT = int(os.environ.get("PORT", 8080))
 
 MSK = timezone(timedelta(hours=3))
-RESULTS_URL = "https://clientsapi01w.bk6bba-resources.com/results/results.json.php"
+
+RESULTS_URLS = [
+    "https://results01w.bk6bba-resources.com/results/results.json.php",
+    "https://results02w.bk6bba-resources.com/results/results.json.php",
+    "https://clientsapi01w.bk6bba-resources.com/results/results.json.php",
+]
+
 LINE_URLS = [
     "https://line01w.bk6bba-resources.com/events/list",
     "https://line02w.bk6bba-resources.com/events/list",
@@ -42,6 +48,7 @@ HEADERS = {
 
 DATA_DIR = "/tmp/tt_data"
 os.makedirs(DATA_DIR, exist_ok=True)
+HISTORY_CACHE_PATH = os.path.join(DATA_DIR, "history_cache.csv")
 
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
@@ -67,6 +74,35 @@ DAYS_INLINE_KEYBOARD = InlineKeyboardMarkup(
         ],
     ]
 )
+
+
+# ---------- ЛОКАЛЬНЫЙ КЭШ ИСТОРИИ ----------
+def update_history_cache(new_df: pd.DataFrame) -> pd.DataFrame:
+    """Дописывает новые матчи в локальный кэш и хранит последние 16 дней."""
+    if new_df.empty:
+        if os.path.exists(HISTORY_CACHE_PATH):
+            return pd.read_csv(HISTORY_CACHE_PATH)
+        return pd.DataFrame()
+
+    if os.path.exists(HISTORY_CACHE_PATH):
+        try:
+            old_df = pd.read_csv(HISTORY_CACHE_PATH)
+            combined = pd.concat([old_df, new_df], ignore_index=True)
+        except Exception:
+            combined = new_df.copy()
+    else:
+        combined = new_df.copy()
+
+    combined = (
+        combined.drop_duplicates(subset=["datetime_msk", "competition_id", "player_1", "player_2"])
+        .sort_values(["datetime_msk", "league"])
+        .reset_index(drop=True)
+    )
+
+    cutoff_date = (datetime.now(MSK).date() - timedelta(days=16)).isoformat()
+    combined = combined[combined["date_msk"] >= cutoff_date].reset_index(drop=True)
+    combined.to_csv(HISTORY_CACHE_PATH, index=False, encoding="utf-8-sig")
+    return combined
 
 
 # ---------- ПАРСИНГ РЕЗУЛЬТАТОВ ПО API ----------
@@ -131,6 +167,33 @@ def _parse_single_day_json(data: dict) -> list[dict]:
     return rows
 
 
+def _request_day_archive(d_str: str, is_today: bool) -> dict | None:
+    """Пробует получить данные за дату d_str, проверяя поле lineDate в ответе API."""
+    params_variants = (
+        [{"locale": "ru", "date": d_str, "sysId": 1}]
+        if is_today
+        else [
+            {"locale": "ru", "lineDate": d_str, "date": d_str, "sysId": 1},
+            {"locale": "ru", "lineDate": d_str, "sysId": 1},
+        ]
+    )
+
+    for url in RESULTS_URLS:
+        for params in params_variants:
+            try:
+                resp = requests.get(url, params=params, headers=HEADERS, timeout=20)
+                if resp.status_code != 200:
+                    continue
+                data = resp.json()
+                returned_date = str(data.get("lineDate", ""))
+                if is_today or returned_date == d_str:
+                    return data
+            except Exception as e:
+                logger.warning(f"Ошибка {url} ({params}): {e}")
+                continue
+    return None
+
+
 def fetch_tt_results_df(mode: str = "today", n_days: int = 1) -> pd.DataFrame:
     """
     mode:
@@ -140,6 +203,7 @@ def fetch_tt_results_df(mode: str = "today", n_days: int = 1) -> pd.DataFrame:
     """
     now_msk = datetime.now(MSK)
     today_date = now_msk.date()
+    today_str = today_date.isoformat()
 
     if mode == "yesterday":
         target_dates = [(today_date - timedelta(days=1)).isoformat()]
@@ -150,39 +214,43 @@ def fetch_tt_results_df(mode: str = "today", n_days: int = 1) -> pd.DataFrame:
             for offset in range(n_days - 1, -1, -1)
         ]
     else:  # today
-        target_dates = [today_date.isoformat()]
+        target_dates = [today_str]
         if now_msk.hour < 4:
             target_dates.insert(0, (today_date - timedelta(days=1)).isoformat())
 
     all_rows = []
     for idx, d_str in enumerate(target_dates):
-        resp = requests.get(
-            RESULTS_URL,
-            params={"locale": "ru", "date": d_str, "sysId": 1},
-            headers=HEADERS,
-            timeout=20,
-        )
-        resp.raise_for_status()
-        all_rows.extend(_parse_single_day_json(resp.json()))
-        if idx < len(target_dates) - 1:
-            time.sleep(0.4)  # небольшая пауза при многодневной выгрузке
+        is_today = (d_str == today_str)
+        data = _request_day_archive(d_str, is_today=is_today)
+        if data:
+            all_rows.extend(_parse_single_day_json(data))
+        else:
+            logger.warning(f"Архив API не вернул данные за {d_str}")
 
-    if not all_rows:
+        if idx < len(target_dates) - 1:
+            time.sleep(0.4)
+
+    fetched_df = pd.DataFrame(all_rows) if all_rows else pd.DataFrame()
+    # Объединяем с локальным кэшем истории
+    full_cache_df = update_history_cache(fetched_df)
+
+    if full_cache_df.empty:
         return pd.DataFrame()
 
-    df = (
-        pd.DataFrame(all_rows)
-        .drop_duplicates(subset=["datetime_msk", "competition_id", "player_1", "player_2"])
-        .sort_values(["datetime_msk", "league"])
-        .reset_index(drop=True)
-    )
-
-    # Для режима 'yesterday' оставляем строго матчи, стартовавшие вчера по МСК
     if mode == "yesterday":
         yest_str = (today_date - timedelta(days=1)).isoformat()
-        df = df[df["date_msk"] == yest_str].reset_index(drop=True)
+        df = full_cache_df[full_cache_df["date_msk"] == yest_str]
+    elif mode == "ndays":
+        start_str = (today_date - timedelta(days=n_days - 1)).isoformat()
+        df = full_cache_df[full_cache_df["date_msk"] >= start_str]
+    else:  # today
+        if now_msk.hour < 4:
+            yest_str = (today_date - timedelta(days=1)).isoformat()
+            df = full_cache_df[full_cache_df["date_msk"] >= yest_str]
+        else:
+            df = full_cache_df[full_cache_df["date_msk"] == today_str]
 
-    return df
+    return df.sort_values(["datetime_msk", "league"]).reset_index(drop=True)
 
 
 # ---------- ПАРСИНГ ЛИНИИ ПО API ----------
@@ -354,7 +422,7 @@ async def send_results_yesterday(update: Update, context: ContextTypes.DEFAULT_T
     try:
         df = await asyncio.to_thread(fetch_tt_results_df, "yesterday")
         if df.empty:
-            await msg.edit_text("❌ Матчи за вчера не найдены.")
+            await msg.edit_text("❌ Матчи за вчера не найдены (зеркало архива не отдало данные за эту дату).")
             return
 
         yest_str = (datetime.now(MSK).date() - timedelta(days=1)).isoformat()
@@ -378,12 +446,13 @@ async def send_results_ndays(target_msg, n_days: int):
             return
 
         today_str = datetime.now(MSK).strftime("%Y-%m-%d")
+        dates_count = df["date_msk"].nunique()
         xlsx_bytes = await asyncio.to_thread(save_files, df, f"last_{n_days}d", False)
         await status_msg.delete()
         await target_msg.reply_document(
             document=io.BytesIO(xlsx_bytes),
             filename=f"tt_last_{n_days}_days_{today_str}.xlsx",
-            caption=f"📅 Результаты за {n_days} дн.: {len(df)} уникальных матчей",
+            caption=f"📅 Результаты за {n_days} дн. (дат в файле: {dates_count}): {len(df)} уникальных матчей",
         )
     except Exception as e:
         await status_msg.edit_text(f"❌ Ошибка выгрузки за {n_days} дн.: {str(e)[:250]}")
