@@ -60,7 +60,7 @@ HISTORY_CACHE_PATH = os.path.join(DATA_DIR, "history_cache.csv")
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
         ["📊 Результаты (сегодня)", "⏪ Результаты (вчера)"],
-        ["📅 Результаты за N дней (2–15)", "🎾 Линия 6ч (расширенная)"],
+        ["📅 Результаты за N дней (2–30)", "🎾 Линия 6ч (расширенная)"],
         ["📦 Оба файла (сегодня + линия 6ч)", "🆔 Мой ID"],
     ],
     resize_keyboard=True,
@@ -72,12 +72,15 @@ DAYS_INLINE_KEYBOARD = InlineKeyboardMarkup(
             InlineKeyboardButton("2 дня", callback_data="days_2"),
             InlineKeyboardButton("3 дня", callback_data="days_3"),
             InlineKeyboardButton("5 дней", callback_data="days_5"),
-            InlineKeyboardButton("7 дней", callback_data="days_7"),
         ],
         [
+            InlineKeyboardButton("7 дней", callback_data="days_7"),
             InlineKeyboardButton("10 дней", callback_data="days_10"),
-            InlineKeyboardButton("14 дней", callback_data="days_14"),
             InlineKeyboardButton("15 дней", callback_data="days_15"),
+        ],
+        [
+            InlineKeyboardButton("20 дней", callback_data="days_20"),
+            InlineKeyboardButton("30 дней", callback_data="days_30"),
         ],
     ]
 )
@@ -111,7 +114,7 @@ def update_history_cache(new_df: pd.DataFrame) -> pd.DataFrame:
         .reset_index(drop=True)
     )
 
-    cutoff_date = (datetime.now(MSK).date() - timedelta(days=16)).isoformat()
+    cutoff_date = (datetime.now(MSK).date() - timedelta(days=31)).isoformat()
     combined = combined[combined["date_msk"] >= cutoff_date].reset_index(drop=True)
     combined.to_csv(HISTORY_CACHE_PATH, index=False, encoding="utf-8-sig")
     return combined
@@ -180,11 +183,6 @@ def _parse_single_day_json(data: dict) -> list[dict]:
 
 
 def _fetch_rows_for_date(d_str: str) -> list[dict]:
-    """
-    Запрашивает результаты за конкретную дату d_str.
-    Проверяет фактические даты матчей внутри ответа (а не заголовок lineDate),
-    чтобы гарантировать получение реальных архивных событий.
-    """
     params_list = [
         {"locale": "ru", "date": d_str, "lineDate": d_str, "sysId": 1},
         {"locale": "ru", "lineDate": d_str, "isArchive": "true", "sysId": 1},
@@ -202,7 +200,6 @@ def _fetch_rows_for_date(d_str: str) -> list[dict]:
                 if not rows:
                     continue
 
-                # Проверяем, есть ли в распарсенных матчах целевая дата d_str
                 dates_in_resp = {r["date_msk"] for r in rows}
                 if d_str in dates_in_resp:
                     logger.info(f"Архив за {d_str} успешно получен с {url} ({len(rows)} строк)")
@@ -223,7 +220,7 @@ def fetch_tt_results_df(mode: str = "today", n_days: int = 1) -> pd.DataFrame:
     if mode == "yesterday":
         target_dates = [(today_date - timedelta(days=1)).isoformat()]
     elif mode == "ndays":
-        n_days = max(2, min(15, n_days))
+        n_days = max(2, min(30, n_days))
         target_dates = [
             (today_date - timedelta(days=offset)).isoformat()
             for offset in range(n_days - 1, -1, -1)
@@ -360,7 +357,6 @@ def fetch_extended_tt_line_dfs(hours_ahead: int = 6) -> tuple[pd.DataFrame, pd.D
     if not main_events:
         return pd.DataFrame(), pd.DataFrame()
 
-    # Параллельно дозагружаем полную роспись (events/event) по всем матчам на 6 часов
     details_by_ev_id = {}
 
     def _load_detail(ev_id: int):
@@ -466,277 +462,4 @@ def fetch_extended_tt_line_dfs(hours_ahead: int = 6) -> tuple[pd.DataFrame, pd.D
                 "Маржа_%": calc_margin(v_over, v_under),
             })
 
-    df_summary = pd.DataFrame(summary_rows).sort_values(["datetime_msk", "league"]).reset_index(drop=True)
-    df_details = (
-        pd.DataFrame(detailed_totals_rows).sort_values(["datetime_msk", "league", "Тотал"]).reset_index(drop=True)
-        if detailed_totals_rows
-        else pd.DataFrame()
-    )
-    return df_summary, df_details
-
-
-def save_single_df(df: pd.DataFrame, prefix: str, save_to_disk: bool = True) -> bytes:
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name=prefix[:31])
-    xlsx_bytes = buf.getvalue()
-
-    if save_to_disk:
-        with open(os.path.join(DATA_DIR, f"{prefix}.xlsx"), "wb") as f:
-            f.write(xlsx_bytes)
-        df.to_csv(os.path.join(DATA_DIR, f"{prefix}.csv"), index=False, encoding="utf-8-sig")
-
-    return xlsx_bytes
-
-
-def save_line_dfs(df_main: pd.DataFrame, df_totals: pd.DataFrame, save_to_disk: bool = True) -> bytes:
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        df_main.to_excel(writer, index=False, sheet_name="Матчи_Сводка")
-        if not df_totals.empty:
-            df_totals.to_excel(writer, index=False, sheet_name="Сетка_Тоталов")
-    xlsx_bytes = buf.getvalue()
-
-    if save_to_disk:
-        with open(os.path.join(DATA_DIR, "line.xlsx"), "wb") as f:
-            f.write(xlsx_bytes)
-        df_main.to_csv(os.path.join(DATA_DIR, "line.csv"), index=False, encoding="utf-8-sig")
-
-    return xlsx_bytes
-
-
-# ---------- ВЕБ-СЕРВЕР ДЛЯ ПРЯМЫХ ССЫЛОК И GOOGLE ТАБЛИЦ ----------
-async def handle_web_file(request: web.Request) -> web.Response:
-    filename = request.match_info.get("filename", "")
-    allowed = {"today.xlsx", "today.csv", "line.xlsx", "line.csv"}
-    if filename not in allowed:
-        return web.Response(status=404, text="File not found")
-
-    filepath = os.path.join(DATA_DIR, filename)
-    if not os.path.exists(filepath):
-        if filename.startswith("today"):
-            df = await asyncio.to_thread(fetch_tt_results_df, "today")
-            if not df.empty:
-                await asyncio.to_thread(save_single_df, df, "today", True)
-        else:
-            df_m, df_t = await asyncio.to_thread(fetch_extended_tt_line_dfs, 6)
-            if not df_m.empty:
-                await asyncio.to_thread(save_line_dfs, df_m, df_t, True)
-
-    if not os.path.exists(filepath):
-        return web.Response(status=404, text="No data yet")
-
-    return web.FileResponse(filepath)
-
-
-async def start_web_server():
-    app_web = web.Application()
-    app_web.router.add_get("/{filename}", handle_web_file)
-    runner = web.AppRunner(app_web)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
-    await site.start()
-    logger.info(f"🌐 HTTP-сервер запущен на порту {PORT}")
-
-
-# ---------- ОБРАБОТЧИКИ TELEGRAM ----------
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "👋 Выбери нужный отчет в меню ниже.\n"
-        "• Результаты за сегодня, вчера или за 2–15 дней.\n"
-        "• Расширенная линия на 6 часов (с сеткой тоталов, форами и 1-м сетом).",
-        reply_markup=MAIN_KEYBOARD,
-    )
-
-
-async def send_my_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    await update.message.reply_text(f"Твой Telegram ID: `{chat_id}`", parse_mode="Markdown")
-
-
-async def send_results_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = await update.message.reply_text("⏳ Загружаю результаты за сегодня...")
-    try:
-        df = await asyncio.to_thread(fetch_tt_results_df, "today")
-        if df.empty:
-            await msg.edit_text("❌ Завершенных матчей за сегодня пока нет.")
-            return
-
-        xlsx_bytes = await asyncio.to_thread(save_single_df, df, "today", True)
-        now_str = datetime.now(MSK).strftime("%Y-%m-%d_%H%M")
-        await msg.delete()
-        await update.message.reply_document(
-            document=io.BytesIO(xlsx_bytes),
-            filename=f"tt_today_{now_str}.xlsx",
-            caption=f"📊 Результаты за сегодня: {len(df)} матчей ({datetime.now(MSK).strftime('%d.%m %H:%M')} МСК)",
-        )
-    except Exception as e:
-        await msg.edit_text(f"❌ Ошибка: {str(e)[:250]}")
-
-
-async def send_results_yesterday(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = await update.message.reply_text("⏳ Загружаю архив за вчера...")
-    try:
-        df = await asyncio.to_thread(fetch_tt_results_df, "yesterday")
-        if df.empty:
-            await msg.edit_text("❌ Архив за вчера не отдал данные (возможно, зеркало временно закрыто для IP сервера).")
-            return
-
-        yest_str = (datetime.now(MSK).date() - timedelta(days=1)).isoformat()
-        xlsx_bytes = await asyncio.to_thread(save_single_df, df, f"yesterday_{yest_str}", False)
-        await msg.delete()
-        await update.message.reply_document(
-            document=io.BytesIO(xlsx_bytes),
-            filename=f"tt_yesterday_{yest_str}.xlsx",
-            caption=f"⏪ Результаты за вчера ({yest_str}): {len(df)} матчей",
-        )
-    except Exception as e:
-        await msg.edit_text(f"❌ Ошибка: {str(e)[:250]}")
-
-
-async def send_results_ndays(target_msg, n_days: int):
-    status_msg = await target_msg.reply_text(f"⏳ Собираю архив за {n_days} дн....")
-    try:
-        df = await asyncio.to_thread(fetch_tt_results_df, "ndays", n_days)
-        if df.empty:
-            await status_msg.edit_text("❌ Матчи за выбранный период не найдены.")
-            return
-
-        today_str = datetime.now(MSK).strftime("%Y-%m-%d")
-        dates_count = df["date_msk"].nunique()
-        xlsx_bytes = await asyncio.to_thread(save_single_df, df, f"last_{n_days}d", False)
-        await status_msg.delete()
-        await target_msg.reply_document(
-            document=io.BytesIO(xlsx_bytes),
-            filename=f"tt_last_{n_days}_days_{today_str}.xlsx",
-            caption=f"📅 Результаты за {n_days} дн. (дат в файле: {dates_count}): {len(df)} уникальных матчей",
-        )
-    except Exception as e:
-        await status_msg.edit_text(f"❌ Ошибка выгрузки за {n_days} дн.: {str(e)[:250]}")
-
-
-async def ask_ndays(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Выбери количество дней из кнопок ниже или отправь в чат любое число от **2** до **15**:",
-        reply_markup=DAYS_INLINE_KEYBOARD,
-        parse_mode="Markdown",
-    )
-
-
-async def handle_days_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    if query.data.startswith("days_"):
-        n_days = int(query.data.split("_")[1])
-        await send_results_ndays(query.message, n_days)
-
-
-async def send_line(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = await update.message.reply_text("⏳ Собираю расширенную линию НТ на 6 часов (включая альтернативные тоталы)...")
-    try:
-        df_main, df_totals = await asyncio.to_thread(fetch_extended_tt_line_dfs, 6)
-        if df_main.empty:
-            await msg.edit_text("❌ В линии на ближайшие 6 часов матчей НТ не найдено.")
-            return
-
-        xlsx_bytes = await asyncio.to_thread(save_line_dfs, df_main, df_totals, True)
-        now_str = datetime.now(MSK).strftime("%Y-%m-%d_%H%M")
-        avg_t = round(df_main["Кол_во_тоталов"].mean(), 1)
-        await msg.delete()
-        await update.message.reply_document(
-            document=io.BytesIO(xlsx_bytes),
-            filename=f"tt_ext_line_6h_{now_str}.xlsx",
-            caption=(
-                f"🎾 Расширенная линия (6 ч): {len(df_main)} матчей | "
-                f"в ср. {avg_t} тоталов/матч ({datetime.now(MSK).strftime('%d.%m %H:%M')} МСК)"
-            ),
-        )
-    except Exception as e:
-        await msg.edit_text(f"❌ Ошибка линии: {str(e)[:250]}")
-
-
-async def send_both(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await send_results_today(update, context)
-    await send_line(update, context)
-
-
-# ---------- АВТООТПРАВКА КАЖДЫЕ 2 ЧАСА ----------
-async def scheduled_push(context: ContextTypes.DEFAULT_TYPE):
-    logger.info("Плановое обновление...")
-    try:
-        df_res = await asyncio.to_thread(fetch_tt_results_df, "today")
-        df_main, df_totals = await asyncio.to_thread(fetch_extended_tt_line_dfs, 6)
-
-        now_str = datetime.now(MSK).strftime("%Y-%m-%d_%H%M")
-        time_label = datetime.now(MSK).strftime("%d.%m %H:%M")
-
-        if not df_res.empty:
-            res_bytes = await asyncio.to_thread(save_single_df, df_res, "today", True)
-            if ADMIN_CHAT_ID:
-                await context.bot.send_document(
-                    chat_id=int(ADMIN_CHAT_ID),
-                    document=io.BytesIO(res_bytes),
-                    filename=f"tt_today_{now_str}.xlsx",
-                    caption=f"⏰ Автообновление | Сегодня: {len(df_res)} матчей ({time_label} МСК)",
-                )
-
-        if not df_main.empty:
-            line_bytes = await asyncio.to_thread(save_line_dfs, df_main, df_totals, True)
-            if ADMIN_CHAT_ID:
-                await context.bot.send_document(
-                    chat_id=int(ADMIN_CHAT_ID),
-                    document=io.BytesIO(line_bytes),
-                    filename=f"tt_ext_line_6h_{now_str}.xlsx",
-                    caption=f"⏰ Автообновление | Линия 6 ч: {len(df_main)} матчей ({time_label} МСК)",
-                )
-    except Exception as e:
-        logger.error(f"Ошибка в scheduled_push: {e}")
-
-
-async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    txt = update.message.text.strip()
-
-    if txt == "📊 Результаты (сегодня)":
-        await send_results_today(update, context)
-    elif txt == "⏪ Результаты (вчера)":
-        await send_results_yesterday(update, context)
-    elif txt == "📅 Результаты за N дней (2–15)":
-        await ask_ndays(update, context)
-    elif txt == "🎾 Линия 6ч (расширенная)":
-        await send_line(update, context)
-    elif txt == "📦 Оба файла (сегодня + линия 6ч)":
-        await send_both(update, context)
-    elif txt == "🆔 Мой ID":
-        await send_my_id(update, context)
-    elif txt.isdigit():
-        num = int(txt)
-        if 2 <= num <= 15:
-            await send_results_ndays(update.message, num)
-        else:
-            await update.message.reply_text("Укажи число дней от **2** до **15**.", parse_mode="Markdown")
-
-
-async def post_init(application: Application):
-    await start_web_server()
-
-
-def main():
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
-
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("today", send_results_today))
-    app.add_handler(CommandHandler("yesterday", send_results_yesterday))
-    app.add_handler(CommandHandler("line", send_line))
-    app.add_handler(CommandHandler("both", send_both))
-    app.add_handler(CallbackQueryHandler(handle_days_callback))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
-
-    if app.job_queue:
-        app.job_queue.run_repeating(scheduled_push, interval=7200, first=60)
-
-    logger.info("🤖 Бот запущен")
-    app.run_polling(allowed_updates=["message", "callback_query"])
-
-
-if __name__ == "__main__":
-    main()
+    df_summary = pd.DataFrame(summary_rows).sort_values(["datetime_msk", "league"]).reset_index
