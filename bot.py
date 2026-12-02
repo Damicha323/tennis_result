@@ -24,7 +24,6 @@ logger = logging.getLogger(__name__)
 
 # --- ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ RAILWAY ---
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "")
 PORT = int(os.environ.get("PORT", 8080))
 
 MSK = timezone(timedelta(hours=3))
@@ -60,8 +59,8 @@ HISTORY_CACHE_PATH = os.path.join(DATA_DIR, "history_cache.csv")
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
         ["📊 Результаты (сегодня)", "⏪ Результаты (вчера)"],
-        ["📅 Результаты за N дней (2–30)", "🎾 Линия 6ч (расширенная)"],
-        ["📦 Оба файла (сегодня + линия 6ч)", "🆔 Мой ID"],
+        ["📅 Результаты за N дней (2–30)", "🎾 Линия (наст. теннис)"],
+        ["🔄 Обновить данные для Google Таблиц"],
     ],
     resize_keyboard=True,
 )
@@ -81,6 +80,23 @@ DAYS_INLINE_KEYBOARD = InlineKeyboardMarkup(
         [
             InlineKeyboardButton("20 дней", callback_data="days_20"),
             InlineKeyboardButton("30 дней", callback_data="days_30"),
+        ],
+    ]
+)
+
+LINE_INLINE_KEYBOARD = InlineKeyboardMarkup(
+    [
+        [
+            InlineKeyboardButton("⚡ Обычная 3ч", callback_data="line_std_3"),
+            InlineKeyboardButton("⚡ Обычная 6ч", callback_data="line_std_6"),
+            InlineKeyboardButton("⚡ Обычная 12ч", callback_data="line_std_12"),
+            InlineKeyboardButton("⚡ Обычная 24ч", callback_data="line_std_24"),
+        ],
+        [
+            InlineKeyboardButton("🔍 Расшир. 3ч", callback_data="line_ext_3"),
+            InlineKeyboardButton("🔍 Расшир. 6ч", callback_data="line_ext_6"),
+            InlineKeyboardButton("🔍 Расшир. 12ч", callback_data="line_ext_12"),
+            InlineKeyboardButton("🔍 Расшир. 24ч", callback_data="line_ext_24"),
         ],
     ]
 )
@@ -202,13 +218,10 @@ def _fetch_rows_for_date(d_str: str) -> list[dict]:
 
                 dates_in_resp = {r["date_msk"] for r in rows}
                 if d_str in dates_in_resp:
-                    logger.info(f"Архив за {d_str} успешно получен с {url} ({len(rows)} строк)")
                     return rows
             except Exception as e:
                 logger.warning(f"Сбой запроса {url} за {d_str}: {e}")
                 continue
-
-    logger.warning(f"Не удалось получить матчи именно за {d_str} ни с одного зеркала")
     return []
 
 
@@ -258,7 +271,7 @@ def fetch_tt_results_df(mode: str = "today", n_days: int = 1) -> pd.DataFrame:
     return df.sort_values(["datetime_msk", "league"]).reset_index(drop=True)
 
 
-# ---------- РАСШИРЕННЫЙ ПАРСИНГ ЛИНИИ НА 6 ЧАСОВ ----------
+# ---------- ОБЫЧНАЯ И РАСШИРЕННАЯ ЛИНИЯ ПО API ----------
 def _fetch_json_mirrors(urls: list[str], params: dict) -> dict | None:
     for url in urls:
         try:
@@ -268,6 +281,73 @@ def _fetch_json_mirrors(urls: list[str], params: dict) -> dict | None:
         except Exception:
             continue
     return None
+
+
+def fetch_standard_tt_line_df(hours_ahead: int = 6) -> pd.DataFrame:
+    """Быстрая обычная линия (исход П1/П2, основная фора, основной тотал) за 1 запрос."""
+    data = _fetch_json_mirrors(LINE_URLS, {"lang": "ru", "version": 0, "scopeMarket": 1600})
+    if not data:
+        raise RuntimeError("Не удалось получить линию Fonbet.")
+
+    sports_map = {
+        s["id"]: s.get("name", "")
+        for s in data.get("sports", [])
+        if s.get("parentId") == 3088 or "настольный теннис" in s.get("name", "").lower()
+    }
+
+    factors_by_event = {}
+    for cf in data.get("customFactors", []):
+        ev_id = cf.get("e")
+        factors_by_event[ev_id] = {f.get("f"): (f.get("v"), f.get("pt")) for f in cf.get("factors", [])}
+
+    now_ts = datetime.now(MSK).timestamp()
+    max_ts = now_ts + hours_ahead * 3600
+    rows = []
+
+    for ev in data.get("events", []):
+        if ev.get("level") != 1 or ev.get("place") != "line":
+            continue
+        sport_id = ev.get("sportId")
+        if sport_id not in sports_map:
+            continue
+
+        start_ts = ev.get("startTime", 0)
+        if not (now_ts - 300 <= start_ts <= max_ts):
+            continue
+
+        ev_id = ev.get("id")
+        f_map = factors_by_event.get(ev_id, {})
+
+        p1_odds = f_map.get(921, (None, None))[0]
+        p2_odds = f_map.get(923, (None, None))[0]
+        f1_odds, f1_pt = f_map.get(927, ("", ""))
+        f2_odds, f2_pt = f_map.get(928, ("", ""))
+        tot_over, tot_pt = f_map.get(930, ("", ""))
+        tot_under, _ = f_map.get(931, ("", ""))
+
+        dt_msk = datetime.fromtimestamp(start_ts, tz=MSK)
+        rows.append({
+            "event_id": ev_id,
+            "datetime_msk": dt_msk.strftime("%Y-%m-%d %H:%M"),
+            "league": sports_map.get(sport_id, ""),
+            "player_1": ev.get("team1", ""),
+            "player_2": ev.get("team2", ""),
+            "П1": p1_odds,
+            "П2": p2_odds,
+            "Маржа_1X2_%": calc_margin(p1_odds, p2_odds),
+            "Фора_1": f1_pt,
+            "Кэф_Ф1": f1_odds,
+            "Фора_2": f2_pt,
+            "Кэф_Ф2": f2_odds,
+            "Тотал": tot_pt,
+            "ТБ": tot_over,
+            "ТМ": tot_under,
+        })
+
+    if not rows:
+        return pd.DataFrame()
+
+    return pd.DataFrame(rows).sort_values(["datetime_msk", "league"]).reset_index(drop=True)
 
 
 def _parse_event_markets_universal(custom_factors: list[dict], target_event_id: int, is_set: bool = False) -> dict:
@@ -328,6 +408,7 @@ def _parse_event_markets_universal(custom_factors: list[dict], target_event_id: 
 
 
 def fetch_extended_tt_line_dfs(hours_ahead: int = 6) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Расширенная линия (все тоталы, форы и 1-й сет) на hours_ahead часов."""
     base_data = _fetch_json_mirrors(LINE_URLS, {"lang": "ru", "version": 0, "scopeMarket": 1600})
     if not base_data:
         raise RuntimeError("Не удалось получить общую линию Fonbet.")
@@ -480,7 +561,7 @@ def save_single_df(df: pd.DataFrame, prefix: str, save_to_disk: bool = True) -> 
     if save_to_disk:
         with open(os.path.join(DATA_DIR, f"{prefix}.xlsx"), "wb") as f:
             f.write(xlsx_bytes)
-        df.to_csv(os.path.join(DATA_DIR, f"{prefix}.csv"), index=False, encoding="utf-8-sig")
+        df.to_csv(os.path.join(DATA_DIR, f"{prefix}.csv"), index=False, sep=";", decimal=",", encoding="utf-8-sig")
 
     return xlsx_bytes
 
@@ -496,12 +577,12 @@ def save_line_dfs(df_main: pd.DataFrame, df_totals: pd.DataFrame, save_to_disk: 
     if save_to_disk:
         with open(os.path.join(DATA_DIR, "line.xlsx"), "wb") as f:
             f.write(xlsx_bytes)
-        df_main.to_csv(os.path.join(DATA_DIR, "line.csv"), index=False, encoding="utf-8-sig")
+        df_main.to_csv(os.path.join(DATA_DIR, "line.csv"), index=False, sep=";", decimal=",", encoding="utf-8-sig")
 
     return xlsx_bytes
 
 
-# ---------- ВЕБ-СЕРВЕР ДЛЯ ПРЯМЫХ ССЫЛОК И GOOGLE ТАБЛИЦ ----------
+# ---------- ВЕБ-СЕРВЕР ДЛЯ САЙТА И GOOGLE ТАБЛИЦ ----------
 async def handle_web_file(request: web.Request) -> web.Response:
     filename = request.match_info.get("filename", "")
     allowed = {"today.xlsx", "today.csv", "line.xlsx", "line.csv"}
@@ -538,16 +619,12 @@ async def start_web_server():
 # ---------- ОБРАБОТЧИКИ TELEGRAM ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "👋 Выбери нужный отчет в меню ниже.\n"
+        "👋 Выбери нужное действие в меню ниже:\n"
         "• Результаты за сегодня, вчера или за 2–30 дней.\n"
-        "• Расширенная линия на 6 часов (с сеткой тоталов, форами и 1-м сетом).",
+        "• Линия (обычная или расширенная) на 3, 6, 12 или 24 часа.\n"
+        "• Авторассылка в чат отключена — данные на сайте и для Google Таблиц обновляются в фоне.",
         reply_markup=MAIN_KEYBOARD,
     )
-
-
-async def send_my_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    await update.message.reply_text(f"Твой Telegram ID: `{chat_id}`", parse_mode="Markdown")
 
 
 async def send_results_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -575,7 +652,7 @@ async def send_results_yesterday(update: Update, context: ContextTypes.DEFAULT_T
     try:
         df = await asyncio.to_thread(fetch_tt_results_df, "yesterday")
         if df.empty:
-            await msg.edit_text("❌ Архив за вчера не отдал данные (возможно, зеркало временно закрыто для IP сервера).")
+            await msg.edit_text("❌ Архив за вчера не отдал данные.")
             return
 
         yest_str = (datetime.now(MSK).date() - timedelta(days=1)).isoformat()
@@ -619,74 +696,104 @@ async def ask_ndays(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def handle_days_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def ask_line_options(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Выбери формат линии и горизонт времени:\n"
+        "• **⚡ Обычная** — исход, основная фора и тотал (за 1 сек)\n"
+        "• **🔍 Расширенная** — вся сетка тоталов, форы и 1-й сет",
+        reply_markup=LINE_INLINE_KEYBOARD,
+        parse_mode="Markdown",
+    )
+
+
+async def send_line_selected(target_msg, mode: str, hours: int):
+    label = "обычную" if mode == "std" else "расширенную"
+    status_msg = await target_msg.reply_text(f"⏳ Собираю {label} линию НТ на {hours} ч....")
+    try:
+        now_str = datetime.now(MSK).strftime("%Y-%m-%d_%H%M")
+        time_msk = datetime.now(MSK).strftime("%d.%m %H:%M")
+
+        if mode == "std":
+            df = await asyncio.to_thread(fetch_standard_tt_line_df, hours)
+            if df.empty:
+                await status_msg.edit_text(f"❌ В линии на ближайшие {hours} ч. матчей НТ не найдено.")
+                return
+            xlsx_bytes = await asyncio.to_thread(save_single_df, df, "line", True)
+            await status_msg.delete()
+            await target_msg.reply_document(
+                document=io.BytesIO(xlsx_bytes),
+                filename=f"tt_line_{hours}h_{now_str}.xlsx",
+                caption=f"⚡ Обычная линия ({hours} ч): {len(df)} матчей ({time_msk} МСК)",
+            )
+        else:
+            df_main, df_totals = await asyncio.to_thread(fetch_extended_tt_line_dfs, hours)
+            if df_main.empty:
+                await status_msg.edit_text(f"❌ В линии на ближайшие {hours} ч. матчей НТ не найдено.")
+                return
+            xlsx_bytes = await asyncio.to_thread(save_line_dfs, df_main, df_totals, True)
+            avg_t = round(df_main["Кол_во_тоталов"].mean(), 1)
+            await status_msg.delete()
+            await target_msg.reply_document(
+                document=io.BytesIO(xlsx_bytes),
+                filename=f"tt_ext_line_{hours}h_{now_str}.xlsx",
+                caption=(
+                    f"🔍 Расширенная линия ({hours} ч): {len(df_main)} матчей | "
+                    f"в ср. {avg_t} тоталов/матч ({time_msk} МСК)"
+                ),
+            )
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Ошибка линии: {str(e)[:250]}")
+
+
+async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    if query.data.startswith("days_"):
-        n_days = int(query.data.split("_")[1])
+    data = query.data
+
+    if data.startswith("days_"):
+        n_days = int(data.split("_")[1])
         await send_results_ndays(query.message, n_days)
+    elif data.startswith("line_"):
+        # формат callback_data: line_std_6 или line_ext_12
+        _, mode, hours_str = data.split("_")
+        await send_line_selected(query.message, mode, int(hours_str))
 
 
-async def send_line(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = await update.message.reply_text("⏳ Собираю расширенную линию НТ на 6 часов (включая альтернативные тоталы)...")
-    try:
-        df_main, df_totals = await asyncio.to_thread(fetch_extended_tt_line_dfs, 6)
-        if df_main.empty:
-            await msg.edit_text("❌ В линии на ближайшие 6 часов матчей НТ не найдено.")
-            return
-
-        xlsx_bytes = await asyncio.to_thread(save_line_dfs, df_main, df_totals, True)
-        now_str = datetime.now(MSK).strftime("%Y-%m-%d_%H%M")
-        avg_t = round(df_main["Кол_во_тоталов"].mean(), 1)
-        await msg.delete()
-        await update.message.reply_document(
-            document=io.BytesIO(xlsx_bytes),
-            filename=f"tt_ext_line_6h_{now_str}.xlsx",
-            caption=(
-                f"🎾 Расширенная линия (6 ч): {len(df_main)} матчей | "
-                f"в ср. {avg_t} тоталов/матч ({datetime.now(MSK).strftime('%d.%m %H:%M')} МСК)"
-            ),
-        )
-    except Exception as e:
-        await msg.edit_text(f"❌ Ошибка линии: {str(e)[:250]}")
-
-
-async def send_both(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await send_results_today(update, context)
-    await send_line(update, context)
-
-
-# ---------- АВТООТПРАВКА КАЖДЫЕ 2 ЧАСА ----------
-async def scheduled_push(context: ContextTypes.DEFAULT_TYPE):
-    logger.info("Плановое обновление...")
+async def force_web_sync(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.message.reply_text("🔄 Обновляю файлы для сайта и Google Таблиц...")
     try:
         df_res = await asyncio.to_thread(fetch_tt_results_df, "today")
-        df_main, df_totals = await asyncio.to_thread(fetch_extended_tt_line_dfs, 6)
-
-        now_str = datetime.now(MSK).strftime("%Y-%m-%d_%H%M")
-        time_label = datetime.now(MSK).strftime("%d.%m %H:%M")
-
         if not df_res.empty:
-            res_bytes = await asyncio.to_thread(save_single_df, df_res, "today", True)
-            if ADMIN_CHAT_ID:
-                await context.bot.send_document(
-                    chat_id=int(ADMIN_CHAT_ID),
-                    document=io.BytesIO(res_bytes),
-                    filename=f"tt_today_{now_str}.xlsx",
-                    caption=f"⏰ Автообновление | Сегодня: {len(df_res)} матчей ({time_label} МСК)",
-                )
+            await asyncio.to_thread(save_single_df, df_res, "today", True)
 
+        df_main, df_totals = await asyncio.to_thread(fetch_extended_tt_line_dfs, 6)
         if not df_main.empty:
-            line_bytes = await asyncio.to_thread(save_line_dfs, df_main, df_totals, True)
-            if ADMIN_CHAT_ID:
-                await context.bot.send_document(
-                    chat_id=int(ADMIN_CHAT_ID),
-                    document=io.BytesIO(line_bytes),
-                    filename=f"tt_ext_line_6h_{now_str}.xlsx",
-                    caption=f"⏰ Автообновление | Линия 6 ч: {len(df_main)} матчей ({time_label} МСК)",
-                )
+            await asyncio.to_thread(save_line_dfs, df_main, df_totals, True)
+
+        await msg.edit_text(
+            f"✅ Файлы на сервере обновлены ({datetime.now(MSK).strftime('%H:%M')} МСК):\n"
+            f"• Результаты сегодня: {len(df_res)} матчей\n"
+            f"• Линия (6 ч): {len(df_main)} матчей"
+        )
     except Exception as e:
-        logger.error(f"Ошибка в scheduled_push: {e}")
+        await msg.edit_text(f"❌ Ошибка обновления: {str(e)[:250]}")
+
+
+# ---------- ТИХОЕ ФОНОВОЕ ОБНОВЛЕНИЕ ТОЛЬКО ДЛЯ САЙТА / GOOGLE ТАБЛИЦ ----------
+async def silent_background_sync(context: ContextTypes.DEFAULT_TYPE):
+    logger.info("Тихое фоновое обновление файлов для веб-сервера и Google Таблиц...")
+    try:
+        df_res = await asyncio.to_thread(fetch_tt_results_df, "today")
+        if not df_res.empty:
+            await asyncio.to_thread(save_single_df, df_res, "today", True)
+
+        df_main, df_totals = await asyncio.to_thread(fetch_extended_tt_line_dfs, 6)
+        if not df_main.empty:
+            await asyncio.to_thread(save_line_dfs, df_main, df_totals, True)
+
+        logger.info(f"Веб-файлы обновлены: сегодня={len(df_res)}, линия={len(df_main)}")
+    except Exception as e:
+        logger.error(f"Ошибка в silent_background_sync: {e}")
 
 
 async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -698,12 +805,10 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_results_yesterday(update, context)
     elif txt == "📅 Результаты за N дней (2–30)":
         await ask_ndays(update, context)
-    elif txt == "🎾 Линия 6ч (расширенная)":
-        await send_line(update, context)
-    elif txt == "📦 Оба файла (сегодня + линия 6ч)":
-        await send_both(update, context)
-    elif txt == "🆔 Мой ID":
-        await send_my_id(update, context)
+    elif txt == "🎾 Линия (наст. теннис)":
+        await ask_line_options(update, context)
+    elif txt == "🔄 Обновить данные для Google Таблиц":
+        await force_web_sync(update, context)
     elif txt.isdigit():
         num = int(txt)
         if 2 <= num <= 30:
@@ -722,15 +827,16 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("today", send_results_today))
     app.add_handler(CommandHandler("yesterday", send_results_yesterday))
-    app.add_handler(CommandHandler("line", send_line))
-    app.add_handler(CommandHandler("both", send_both))
-    app.add_handler(CallbackQueryHandler(handle_days_callback))
+    app.add_handler(CommandHandler("line", ask_line_options))
+    app.add_handler(CommandHandler("sync", force_web_sync))
+    app.add_handler(CallbackQueryHandler(handle_callbacks))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
 
+    # Тихое обновление файлов на веб-сервере раз в час (без отправки сообщений в Telegram)
     if app.job_queue:
-        app.job_queue.run_repeating(scheduled_push, interval=7200, first=60)
+        app.job_queue.run_repeating(silent_background_sync, interval=3600, first=30)
 
-    logger.info("🤖 Бот запущен")
+    logger.info("🤖 Бот запущен (без спама в чат, веб-синхронизация активна)")
     app.run_polling(allowed_updates=["message", "callback_query"])
 
 
