@@ -59,7 +59,7 @@ HISTORY_CACHE_PATH = os.path.join(DATA_DIR, "history_cache.csv")
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
         ["📊 Результаты (сегодня)", "⏪ Результаты (вчера)"],
-        ["📅 Результаты за N дней (2–30)", "🎾 Линия (наст. теннис)"],
+        ["📅 Результаты за N дней (1–30)", "🎾 Линия (наст. теннис)"],
         ["🔄 Обновить данные для Google Таблиц"],
     ],
     resize_keyboard=True,
@@ -68,16 +68,17 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
 DAYS_INLINE_KEYBOARD = InlineKeyboardMarkup(
     [
         [
-            InlineKeyboardButton("2 дня", callback_data="days_2"),
+            InlineKeyboardButton("1 день (сегодня)", callback_data="days_1"),
+            InlineKeyboardButton("2 дня (+вчера)", callback_data="days_2"),
             InlineKeyboardButton("3 дня", callback_data="days_3"),
-            InlineKeyboardButton("5 дней", callback_data="days_5"),
         ],
         [
+            InlineKeyboardButton("5 дней", callback_data="days_5"),
             InlineKeyboardButton("7 дней", callback_data="days_7"),
             InlineKeyboardButton("10 дней", callback_data="days_10"),
-            InlineKeyboardButton("15 дней", callback_data="days_15"),
         ],
         [
+            InlineKeyboardButton("15 дней", callback_data="days_15"),
             InlineKeyboardButton("20 дней", callback_data="days_20"),
             InlineKeyboardButton("30 дней", callback_data="days_30"),
         ],
@@ -233,7 +234,8 @@ def fetch_tt_results_df(mode: str = "today", n_days: int = 1) -> pd.DataFrame:
     if mode == "yesterday":
         target_dates = [(today_date - timedelta(days=1)).isoformat()]
     elif mode == "ndays":
-        n_days = max(2, min(30, n_days))
+        n_days = max(1, min(30, n_days))
+        # offset от (n_days - 1) до 0: например, при n_days=2 берет вчера (offset=1) и сегодня (offset=0)
         target_dates = [
             (today_date - timedelta(days=offset)).isoformat()
             for offset in range(n_days - 1, -1, -1)
@@ -620,7 +622,7 @@ async def start_web_server():
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "👋 Выбери нужное действие в меню ниже:\n"
-        "• Результаты за сегодня, вчера или за 2–30 дней.\n"
+        "• Результаты за сегодня, вчера или за 1–30 дней (считая от сегодня назад).\n"
         "• Линия (обычная или расширенная) на 3, 6, 12 или 24 часа.\n"
         "• Авторассылка в чат отключена — данные на сайте и для Google Таблиц обновляются в фоне.",
         reply_markup=MAIN_KEYBOARD,
@@ -668,7 +670,7 @@ async def send_results_yesterday(update: Update, context: ContextTypes.DEFAULT_T
 
 
 async def send_results_ndays(target_msg, n_days: int):
-    status_msg = await target_msg.reply_text(f"⏳ Собираю архив за {n_days} дн....")
+    status_msg = await target_msg.reply_text(f"⏳ Собираю результаты за {n_days} дн. (включая сегодня)...")
     try:
         df = await asyncio.to_thread(fetch_tt_results_df, "ndays", n_days)
         if df.empty:
@@ -677,12 +679,17 @@ async def send_results_ndays(target_msg, n_days: int):
 
         today_str = datetime.now(MSK).strftime("%Y-%m-%d")
         dates_count = df["date_msk"].nunique()
+        min_d = df["date_msk"].min()
+        max_d = df["date_msk"].max()
         xlsx_bytes = await asyncio.to_thread(save_single_df, df, f"last_{n_days}d", False)
         await status_msg.delete()
         await target_msg.reply_document(
             document=io.BytesIO(xlsx_bytes),
             filename=f"tt_last_{n_days}_days_{today_str}.xlsx",
-            caption=f"📅 Результаты за {n_days} дн. (дат в файле: {dates_count}): {len(df)} уникальных матчей",
+            caption=(
+                f"📅 Результаты за {n_days} дн. ({min_d} — {max_d}, дат: {dates_count}): "
+                f"{len(df)} уникальных матчей"
+            ),
         )
     except Exception as e:
         await status_msg.edit_text(f"❌ Ошибка выгрузки за {n_days} дн.: {str(e)[:250]}")
@@ -690,7 +697,10 @@ async def send_results_ndays(target_msg, n_days: int):
 
 async def ask_ndays(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Выбери количество дней из кнопок ниже или отправь в чат любое число от **2** до **30**:",
+        "Выбери период (считая от **сегодня** назад) или отправь в чат любое число от **1** до **30**:\n"
+        "• `1` — только сегодня\n"
+        "• `2` — сегодня + вчера\n"
+        "• `N` — сегодня и `N-1` предыдущих дней",
         reply_markup=DAYS_INLINE_KEYBOARD,
         parse_mode="Markdown",
     )
@@ -754,7 +764,6 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         n_days = int(data.split("_")[1])
         await send_results_ndays(query.message, n_days)
     elif data.startswith("line_"):
-        # формат callback_data: line_std_6 или line_ext_12
         _, mode, hours_str = data.split("_")
         await send_line_selected(query.message, mode, int(hours_str))
 
@@ -803,7 +812,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_results_today(update, context)
     elif txt == "⏪ Результаты (вчера)":
         await send_results_yesterday(update, context)
-    elif txt == "📅 Результаты за N дней (2–30)":
+    elif txt in ("📅 Результаты за N дней (1–30)", "📅 Результаты за N дней (2–30)"):
         await ask_ndays(update, context)
     elif txt == "🎾 Линия (наст. теннис)":
         await ask_line_options(update, context)
@@ -811,10 +820,10 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await force_web_sync(update, context)
     elif txt.isdigit():
         num = int(txt)
-        if 2 <= num <= 30:
+        if 1 <= num <= 30:
             await send_results_ndays(update.message, num)
         else:
-            await update.message.reply_text("Укажи число дней от **2** до **30**.", parse_mode="Markdown")
+            await update.message.reply_text("Укажи число дней от **1** до **30**.", parse_mode="Markdown")
 
 
 async def post_init(application: Application):
@@ -832,7 +841,6 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_callbacks))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
 
-    # Тихое обновление файлов на веб-сервере раз в час (без отправки сообщений в Telegram)
     if app.job_queue:
         app.job_queue.run_repeating(silent_background_sync, interval=3600, first=30)
 
