@@ -87,16 +87,16 @@ DAYS_INLINE_KEYBOARD = InlineKeyboardMarkup(
 LINE_INLINE_KEYBOARD = InlineKeyboardMarkup(
     [
         [
-            InlineKeyboardButton("⚡ Обычная 3ч", callback_data="line_std_3"),
-            InlineKeyboardButton("⚡ Обычная 6ч", callback_data="line_std_6"),
-            InlineKeyboardButton("⚡ Обычная 12ч", callback_data="line_std_12"),
-            InlineKeyboardButton("⚡ Обычная 24ч", callback_data="line_std_24"),
+            InlineKeyboardButton("⚡ 3 ч.", callback_data="line_std_3"),
+            InlineKeyboardButton("⚡ 6 ч.", callback_data="line_std_6"),
+            InlineKeyboardButton("⚡ 12 ч.", callback_data="line_std_12"),
+            InlineKeyboardButton("⚡ 24 ч.", callback_data="line_std_24"),
         ],
         [
-            InlineKeyboardButton("🔍 Расшир. 3ч", callback_data="line_ext_3"),
-            InlineKeyboardButton("🔍 Расшир. 6ч", callback_data="line_ext_6"),
-            InlineKeyboardButton("🔍 Расшир. 12ч", callback_data="line_ext_12"),
-            InlineKeyboardButton("🔍 Расшир. 24ч", callback_data="line_ext_24"),
+            InlineKeyboardButton("🔍 3 ч.", callback_data="line_ext_3"),
+            InlineKeyboardButton("🔍 6 ч.", callback_data="line_ext_6"),
+            InlineKeyboardButton("🔍 12 ч.", callback_data="line_ext_12"),
+            InlineKeyboardButton("🔍 24 ч.", callback_data="line_ext_24"),
         ],
     ]
 )
